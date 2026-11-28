@@ -8,11 +8,13 @@ const {
     openCharacterChat,
     executeSlashCommandsWithOptions,
     Popup,
+    extensionSettings,
+    saveSettingsDebounced,
 } = SillyTavern.getContext();
 import { addJQueryHighlight } from './jquery-highlight.js';
 import { getGroupPastChats } from '../../../group-chats.js';
 import { getPastCharacterChats, animation_duration, animation_easing, getGeneratingApi } from '../../../../script.js';
-import { debounce, timestampToMoment, sortMoments, uuidv4, waitUntilCondition } from '../../../utils.js';
+import { debounce, timestampToMoment, uuidv4, waitUntilCondition } from '../../../utils.js';
 import { debounce_timeout } from '../../../constants.js';
 import { t } from '../../../i18n.js';
 
@@ -29,6 +31,162 @@ const connectionProfiles = document.createElement('div');
 const connectionProfilesStatus = document.createElement('div');
 const connectionProfilesSelect = document.createElement('select');
 const connectionProfilesIcon = document.createElement('img');
+const sortOrderButton = document.createElement('div');
+const sortOrderIcon = document.createElement('i');
+const sortOrderSelect = document.createElement('select');
+
+const SETTINGS_KEY = 'topInfoBar';
+
+/**
+ * @typedef {'name_asc'|'name_desc'|'created_desc'|'created_asc'|'activity_desc'|'activity_asc'} SortOrder
+ */
+
+/**
+ * Available sort orders for chat lists.
+ * @type {{ value: SortOrder, label: string, icon: string, usesActivity: boolean }[]}
+ */
+const sortOrders = [
+    { value: 'name_asc', label: t`Name (A-Z)`, icon: 'fa-arrow-down-a-z', usesActivity: false },
+    { value: 'name_desc', label: t`Name (Z-A)`, icon: 'fa-arrow-down-z-a', usesActivity: false },
+    { value: 'created_desc', label: t`Newest to oldest`, icon: 'fa-arrow-down-9-1', usesActivity: false },
+    { value: 'created_asc', label: t`Oldest to newest`, icon: 'fa-arrow-down-1-9', usesActivity: false },
+    { value: 'activity_desc', label: t`Latest activity`, icon: 'fa-clock-rotate-left', usesActivity: true },
+    { value: 'activity_asc', label: t`Oldest activity`, icon: 'fa-clock', usesActivity: true },
+];
+
+const defaultSettings = Object.freeze({
+    /** @type {SortOrder} Sort order of the chat name dropdown in the top bar */
+    chatListSortOrder: 'name_asc',
+    /** @type {SortOrder} Sort order of the chats sidebar */
+    sideBarSortOrder: 'activity_desc',
+});
+
+/**
+ * Gets the extension settings, initializing missing values with defaults.
+ * @returns {typeof defaultSettings}
+ */
+function getSettings() {
+    if (!extensionSettings[SETTINGS_KEY] || typeof extensionSettings[SETTINGS_KEY] !== 'object') {
+        extensionSettings[SETTINGS_KEY] = {};
+    }
+
+    const settings = extensionSettings[SETTINGS_KEY];
+
+    for (const [key, value] of Object.entries(defaultSettings)) {
+        if (!sortOrders.some(x => x.value === settings[key])) {
+            settings[key] = value;
+        }
+    }
+
+    return settings;
+}
+
+/**
+ * Gets the sort order definition by its value.
+ * @param {string} value Sort order value
+ * @returns {typeof sortOrders[number]} Sort order definition
+ */
+function getSortOrder(value) {
+    return sortOrders.find(x => x.value === value) ?? sortOrders[0];
+}
+
+/**
+ * Parses the creation date from a chat file name.
+ * SillyTavern doesn't store the creation date of a chat, but default chat names
+ * (as well as branches and checkpoints) end with a timestamp of when they were created,
+ * e.g. "Seraphina - 2025-08-08@12h34m56s789ms" or "Seraphina - 2023-5-12 @14h 30m 20s".
+ * @param {string} fileName Chat file name
+ * @returns {number|null} Unix timestamp in milliseconds, or null if the name has no timestamp
+ */
+function getChatCreationDate(fileName) {
+    const match = /(\d{4})-(\d{1,2})-(\d{1,2})\s*@\s*(\d{1,2})h\s*(\d{1,2})m\s*(\d{1,2})s(?:\s*(\d{1,3})ms)?/.exec(String(fileName));
+
+    if (!match) {
+        return null;
+    }
+
+    const [year, month, day, hour, minute, second, millisecond] = match.slice(1).map(x => Number(x ?? 0));
+    const date = new Date(year, month - 1, day, hour, minute, second, millisecond);
+    const timestamp = date.getTime();
+    return Number.isNaN(timestamp) ? null : timestamp;
+}
+
+/**
+ * Gets the last activity date of a chat.
+ * @param {{ last_mes?: any }} chat Chat info
+ * @returns {number|null} Unix timestamp in milliseconds, or null if unknown
+ */
+function getChatActivityDate(chat) {
+    if (!chat || chat.last_mes === undefined || chat.last_mes === null || chat.last_mes === '') {
+        return null;
+    }
+
+    const date = typeof chat.last_mes?.isValid === 'function' ? chat.last_mes : timestampToMoment(chat.last_mes);
+    return date?.isValid() ? date.valueOf() : null;
+}
+
+/**
+ * Sorts a list of chats in place according to the sort order.
+ * Chats without a known date are placed at the end, sorted by name.
+ * @template {{ file_name: string, last_mes?: any }} T
+ * @param {T[]} chats List of chats
+ * @param {SortOrder} sortOrder Sort order
+ * @returns {T[]} Sorted list of chats
+ */
+function sortChats(chats, sortOrder) {
+    const compareNames = (a, b) => String(a.file_name).localeCompare(String(b.file_name));
+
+    const compareDates = (getDate, descending) => (a, b) => {
+        const dateA = getDate(a);
+        const dateB = getDate(b);
+
+        if (dateA === null && dateB === null) {
+            return compareNames(a, b);
+        }
+        if (dateA === null) {
+            return 1;
+        }
+        if (dateB === null) {
+            return -1;
+        }
+        if (dateA === dateB) {
+            return compareNames(a, b);
+        }
+
+        return descending ? dateB - dateA : dateA - dateB;
+    };
+
+    const creationDate = (chat) => getChatCreationDate(chat.file_name);
+
+    switch (sortOrder) {
+        case 'name_desc':
+            return chats.sort((a, b) => compareNames(b, a));
+        case 'created_desc':
+            return chats.sort(compareDates(creationDate, true));
+        case 'created_asc':
+            return chats.sort(compareDates(creationDate, false));
+        case 'activity_desc':
+            return chats.sort(compareDates(getChatActivityDate, true));
+        case 'activity_asc':
+            return chats.sort(compareDates(getChatActivityDate, false));
+        case 'name_asc':
+        default:
+            return chats.sort(compareNames);
+    }
+}
+
+/**
+ * Normalizes chat info returned by the server.
+ * @param {object} chat Chat info
+ * @returns {object} Chat info with a clean file name and a moment for the last message date
+ */
+function prettifyChat(chat) {
+    return {
+        ...chat,
+        last_mes: timestampToMoment(chat.last_mes),
+        file_name: String(chat.file_name).replace('.jsonl', ''),
+    };
+}
 
 const icons = [
     {
@@ -152,33 +310,51 @@ function setChatName(name) {
 
     if (!isNotInChat && typeof openGroupChat === 'function' && typeof openCharacterChat === 'function') {
         setTimeout(async () => {
+            const settings = getSettings();
+            const sortOrder = getSortOrder(settings.chatListSortOrder);
+            const isSideBarVisible = !!document.getElementById('extensionSideBar')?.classList.contains('visible');
+
+            // Detailed chat info is expensive to get, so only fetch it if it's actually needed.
+            // If both the dropdown and the sidebar need it, fetch it once and share.
+            const chatFiles = (sortOrder.usesActivity || isSideBarVisible) ? (await getChatFiles()).map(prettifyChat) : null;
+
+            /** @type {{ file_name: string, last_mes?: any }[]} */
             const list = [];
-            const context = SillyTavern.getContext();
-            if (context.groupId) {
-                const group = context.groups.find(x => x.id == context.groupId);
-                if (group) {
-                    list.push(...group.chats);
+            if (sortOrder.usesActivity && chatFiles?.length) {
+                list.push(...chatFiles);
+            } else {
+                const context = SillyTavern.getContext();
+                if (context.groupId) {
+                    const group = context.groups.find(x => x.id == context.groupId);
+                    if (group) {
+                        list.push(...group.chats.map(x => ({ file_name: String(x) })));
+                    }
+                }
+                else {
+                    const characterAvatar = context.characters[context.characterId]?.avatar;
+                    list.push(...(await getListOfCharacterChats(characterAvatar)).map(x => ({ file_name: x })));
                 }
             }
-            else {
-                const characterAvatar = context.characters[context.characterId]?.avatar;
-                list.push(...await getListOfCharacterChats(characterAvatar));
+
+            // Chat may have been switched while we were waiting
+            if (getCurrentChatId() !== name) {
+                return;
             }
 
             if (list.length > 0) {
                 chatName.innerHTML = '';
-                list.sort((a, b) => a.localeCompare(b)).forEach((x) => {
+                sortChats(list, sortOrder.value).forEach((x) => {
                     const option = document.createElement('option');
-                    option.innerText = x;
-                    option.value = x;
-                    option.selected = x === name;
+                    option.innerText = x.file_name;
+                    option.value = x.file_name;
+                    option.selected = x.file_name === name;
 
                     chatName.appendChild(option);
                 });
                 chatName.disabled = false;
             }
 
-            await populateSideBar();
+            await populateSideBar(chatFiles);
         }, 0);
     }
 
@@ -260,6 +436,133 @@ function addTopBar() {
     searchInput.addEventListener('input', () => searchDebounced(searchInput.value.trim()));
     topBar.append(chatName, searchInput);
     sheld.insertBefore(topBar, chat);
+}
+
+function addSortOrderButton() {
+    sortOrderButton.id = 'extensionTopBarSortOrder';
+    sortOrderButton.classList.add('right_menu_button');
+    sortOrderIcon.classList.add('fa-fw', 'fa-solid');
+    sortOrderSelect.id = 'extensionTopBarSortOrderSelect';
+
+    for (const sortOrder of sortOrders) {
+        const option = document.createElement('option');
+        option.value = sortOrder.value;
+        option.textContent = sortOrder.label;
+        sortOrderSelect.appendChild(option);
+    }
+
+    sortOrderSelect.addEventListener('change', () => setChatListSortOrder(sortOrderSelect.value));
+    sortOrderButton.append(sortOrderIcon, sortOrderSelect);
+    topBar.insertBefore(sortOrderButton, searchInput);
+    updateSortOrderControls();
+}
+
+/**
+ * Updates the sort order controls to reflect the current settings.
+ */
+function updateSortOrderControls() {
+    const settings = getSettings();
+    const chatListSortOrder = getSortOrder(settings.chatListSortOrder);
+
+    sortOrderSelect.value = chatListSortOrder.value;
+    sortOrderIcon.classList.remove(...sortOrders.map(x => x.icon));
+    sortOrderIcon.classList.add(chatListSortOrder.icon);
+    sortOrderButton.title = sortOrderSelect.title = t`Sort chats` + `: ${chatListSortOrder.label}`;
+
+    const chatListSettingsSelect = /** @type {HTMLSelectElement} */ (document.getElementById('extensionTopBarSettingsChatListSort'));
+    if (chatListSettingsSelect) {
+        chatListSettingsSelect.value = chatListSortOrder.value;
+    }
+
+    const sideBarSettingsSelect = /** @type {HTMLSelectElement} */ (document.getElementById('extensionTopBarSettingsSideBarSort'));
+    if (sideBarSettingsSelect) {
+        sideBarSettingsSelect.value = getSortOrder(settings.sideBarSortOrder).value;
+    }
+}
+
+/**
+ * Sets the sort order of the chat name dropdown.
+ * @param {string} value Sort order value
+ */
+function setChatListSortOrder(value) {
+    const settings = getSettings();
+    settings.chatListSortOrder = getSortOrder(value).value;
+    saveSettingsDebounced();
+    updateSortOrderControls();
+    setChatName(getCurrentChatId());
+}
+
+/**
+ * Sets the sort order of the chats sidebar.
+ * @param {string} value Sort order value
+ */
+async function setSideBarSortOrder(value) {
+    const settings = getSettings();
+    settings.sideBarSortOrder = getSortOrder(value).value;
+    saveSettingsDebounced();
+    updateSortOrderControls();
+    await populateSideBar();
+}
+
+function addSettings() {
+    const settingsContainer = document.getElementById('extensions_settings2') ?? document.getElementById('extensions_settings');
+
+    if (!settingsContainer) {
+        console.warn('Extension settings container not found. Settings will not be added.');
+        return;
+    }
+
+    const drawer = document.createElement('div');
+    drawer.id = 'extensionTopBarSettings';
+    drawer.classList.add('inline-drawer');
+
+    const header = document.createElement('div');
+    header.classList.add('inline-drawer-toggle', 'inline-drawer-header');
+    const title = document.createElement('b');
+    title.textContent = t`Chat Top Bar`;
+    const chevron = document.createElement('div');
+    chevron.classList.add('inline-drawer-icon', 'fa-solid', 'fa-circle-chevron-down', 'down');
+    header.append(title, chevron);
+
+    const content = document.createElement('div');
+    content.classList.add('inline-drawer-content');
+
+    /**
+     * @param {string} id Select element ID
+     * @param {string} labelText Label text
+     * @param {(value: string) => any} onChange Change handler
+     */
+    const createSortSelect = (id, labelText, onChange) => {
+        const label = document.createElement('label');
+        label.htmlFor = id;
+        label.textContent = labelText;
+
+        const select = document.createElement('select');
+        select.id = id;
+        select.classList.add('text_pole');
+
+        for (const sortOrder of sortOrders) {
+            const option = document.createElement('option');
+            option.value = sortOrder.value;
+            option.textContent = sortOrder.label;
+            select.appendChild(option);
+        }
+
+        select.addEventListener('change', () => onChange(select.value));
+        content.append(label, select);
+    };
+
+    createSortSelect('extensionTopBarSettingsChatListSort', t`Chat list sort order`, setChatListSortOrder);
+    createSortSelect('extensionTopBarSettingsSideBarSort', t`Sidebar sort order`, setSideBarSortOrder);
+
+    const hint = document.createElement('small');
+    hint.classList.add('extensionTopBarSettingsHint');
+    hint.textContent = t`Creation date is read from the chat file name. Chats without a date in their name are listed last. Sorting by activity needs to read every chat file, which may be slower for characters with many chats.`;
+    content.append(hint);
+
+    drawer.append(header, content);
+    settingsContainer.appendChild(drawer);
+    updateSortOrderControls();
 }
 
 function addIcons() {
@@ -402,7 +705,11 @@ async function onToggleSidebarClick() {
     savePanelsState();
 }
 
-async function populateSideBar() {
+/**
+ * Populates the sidebar with the list of chats.
+ * @param {object[]|null} [prefetchedChats] Already fetched and prettified chat files, if available
+ */
+async function populateSideBar(prefetchedChats = null) {
     const sidebar = document.getElementById('extensionSideBar');
     const loader = document.getElementById('extensionSideBarLoader');
     const container = document.getElementById('extensionSideBarContainer');
@@ -419,14 +726,10 @@ async function populateSideBar() {
     loader.classList.add('displayNone');
     const processId = uuidv4();
     const scrollTop = container.scrollTop;
-    const prettify = x => {
-        x.last_mes = timestampToMoment(x.last_mes);
-        x.file_name = String(x.file_name).replace('.jsonl', '');
-        return x;
-    };
     container.dataset.processId = processId;
     const chatId = getCurrentChatId();
-    const chats = (await getChatFiles()).map(prettify).sort((a, b) => sortMoments(a.last_mes, b.last_mes));
+    const chatFiles = Array.isArray(prefetchedChats) ? [...prefetchedChats] : (await getChatFiles()).map(prettifyChat);
+    const chats = sortChats(chatFiles, getSortOrder(getSettings().sideBarSortOrder).value);
 
     if (container.dataset.processId !== processId) {
         console.log(t`Aborting populateSideBar due to process id mismatch`);
@@ -459,8 +762,8 @@ async function populateSideBar() {
 
         const chatDate = document.createElement('small');
         chatDate.classList.add('chatDate');
-        chatDate.textContent = chat.last_mes.format('l');
-        chatDate.title = chat.last_mes.format('LL LT');
+        chatDate.textContent = chat.last_mes.isValid() ? chat.last_mes.format('l') : '';
+        chatDate.title = chat.last_mes.isValid() ? chat.last_mes.format('LL LT') : '';
 
         const chatNameContainer = document.createElement('div');
         chatNameContainer.classList.add('chatNameContainer');
@@ -504,7 +807,7 @@ async function populateSideBar() {
     /** @type {HTMLElement} */
     const selectedElement = container.querySelector('.selected');
     const isSelectedElementVisible = selectedElement && selectedElement.offsetTop >= container.scrollTop && selectedElement.offsetTop <= container.scrollTop + container.clientHeight;
-    if (!isSelectedElementVisible) {
+    if (selectedElement && !isSelectedElementVisible) {
         container.scrollTop = selectedElement.offsetTop - container.clientHeight / 2;
     }
 
@@ -669,7 +972,9 @@ function restorePanelsState() {
     patchSheldIfNeeded();
     addTopBar();
     addIcons();
+    addSortOrderButton();
     addSideBar();
+    addSettings();
     addConnectionProfiles();
     setChatName(getCurrentChatId());
     chatName.addEventListener('change', onChatNameChange);
