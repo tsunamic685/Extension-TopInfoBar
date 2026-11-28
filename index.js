@@ -342,14 +342,36 @@ function setChatName(name) {
 
             if (list.length > 0) {
                 chatName.innerHTML = '';
-                sortChats(list, sortOrder.value).forEach((x) => {
-                    const option = document.createElement('option');
-                    option.innerText = x.file_name;
-                    option.value = x.file_name;
-                    option.selected = x.file_name === name;
 
-                    chatName.appendChild(option);
-                });
+                // Native selects open scrolled to the selected option, which would land somewhere in the middle
+                // of the sorted list. Pin the current chat in its own group at the top instead, so the list opens
+                // at the top and the rest of the chats follow in the chosen sort order.
+                const currentGroup = document.createElement('optgroup');
+                currentGroup.label = t`Current chat`;
+
+                const currentOption = document.createElement('option');
+                currentOption.innerText = name;
+                currentOption.value = name;
+                currentOption.selected = true;
+                currentGroup.appendChild(currentOption);
+                chatName.appendChild(currentGroup);
+
+                const otherChats = sortChats(list.filter(x => x.file_name !== name), sortOrder.value);
+
+                if (otherChats.length > 0) {
+                    const otherGroup = document.createElement('optgroup');
+                    otherGroup.label = `${t`Other chats`} – ${sortOrder.label}`;
+
+                    for (const x of otherChats) {
+                        const option = document.createElement('option');
+                        option.innerText = x.file_name;
+                        option.value = x.file_name;
+                        otherGroup.appendChild(option);
+                    }
+
+                    chatName.appendChild(otherGroup);
+                }
+
                 chatName.disabled = false;
             }
 
