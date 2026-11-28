@@ -12,7 +12,6 @@ const {
     saveSettingsDebounced,
 } = SillyTavern.getContext();
 import { addJQueryHighlight } from './jquery-highlight.js';
-import { getGroupPastChats } from '../../../group-chats.js';
 import { getPastCharacterChats, animation_duration, animation_easing, getGeneratingApi } from '../../../../script.js';
 import { debounce, timestampToMoment, uuidv4, waitUntilCondition } from '../../../utils.js';
 import { debounce_timeout } from '../../../constants.js';
@@ -388,23 +387,191 @@ async function getListOfCharacterChats(avatar) {
     }
 }
 
-async function getChatFiles() {
-    const context = SillyTavern.getContext();
-    const chatId = getCurrentChatId();
+/**
+ * How long cached chat info is trusted before it's fetched again.
+ * Catches changes made outside of this browser tab (other devices, tabs, or manual file edits).
+ */
+const CHAT_CACHE_TTL = 5 * 60 * 1000;
 
-    if (!chatId) {
-        return [];
-    }
+/** Maximum number of characters/groups to keep chat info cached for. */
+const CHAT_CACHE_MAX_ENTRIES = 20;
+
+/**
+ * Detailed chat info (last message, message count, file size) cached per character or group.
+ * Getting it requires the server to read every chat file in full, which is slow for large chat lists.
+ * @type {Map<string, { timestamp: number, chats: Map<string, object> }>}
+ */
+const chatInfoCache = new Map();
+
+/**
+ * Chat info requests in progress, to avoid fetching the same data twice concurrently.
+ * @type {Map<string, Promise<object[]>>}
+ */
+const chatInfoRequests = new Map();
+
+/**
+ * Gets the cache key for the currently open character or group.
+ * @returns {string|null} Cache key, or null if no character or group is open
+ */
+function getChatCacheKey() {
+    const context = SillyTavern.getContext();
 
     if (context.groupId) {
-        return await getGroupPastChats(context.groupId);
+        return `group:${context.groupId}`;
     }
 
     if (context.characterId !== undefined) {
-        return await getPastCharacterChats(context.characterId);
+        const avatar = context.characters[context.characterId]?.avatar;
+        return avatar ? `character:${avatar}` : null;
     }
 
-    return [];
+    return null;
+}
+
+/**
+ * Removes the file extension from a chat file name.
+ * @param {string} fileName Chat file name
+ * @returns {string} Chat name
+ */
+function getChatNameFromFile(fileName) {
+    return String(fileName).replace('.jsonl', '');
+}
+
+/**
+ * Gets detailed info for a single group chat.
+ * @param {string} chatId Group chat ID
+ * @returns {Promise<object|null>} Chat info, or null if it couldn't be fetched
+ */
+async function getGroupChatInfo(chatId) {
+    try {
+        const response = await fetch('/api/chats/group/info', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ id: chatId }),
+        });
+
+        if (!response.ok) {
+            return null;
+        }
+
+        const data = await response.json();
+        return data?.file_name ? data : null;
+    } catch (error) {
+        console.error('Failed to get group chat info', error);
+        return null;
+    }
+}
+
+/**
+ * Gets detailed info for all chats of the current character or group.
+ * Results are cached and only fetched again if the list of chat files changed or the cache expired.
+ * @returns {Promise<object[]>} List of chat info objects. Don't mutate them, they're shared with the cache.
+ */
+async function getChatFiles() {
+    const chatId = getCurrentChatId();
+    const cacheKey = getChatCacheKey();
+
+    if (!chatId || !cacheKey) {
+        return [];
+    }
+
+    if (chatInfoRequests.has(cacheKey)) {
+        return chatInfoRequests.get(cacheKey);
+    }
+
+    const request = loadChatFiles(cacheKey).finally(() => chatInfoRequests.delete(cacheKey));
+    chatInfoRequests.set(cacheKey, request);
+    return request;
+}
+
+/**
+ * Loads detailed chat info, using the cache where it's still valid.
+ * @param {string} cacheKey Cache key of the current character or group
+ * @returns {Promise<object[]>} List of chat info objects
+ */
+async function loadChatFiles(cacheKey) {
+    const context = SillyTavern.getContext();
+    const cached = chatInfoCache.get(cacheKey);
+    const isFresh = !!cached && (Date.now() - cached.timestamp) < CHAT_CACHE_TTL;
+
+    /** @type {Map<string, object>} */
+    let chats = new Map();
+    let timestamp = Date.now();
+
+    if (context.groupId) {
+        const group = context.groups.find(x => x.id == context.groupId);
+        const chatIds = Array.isArray(group?.chats) ? group.chats.map(String) : [];
+
+        // Group chats can be fetched one by one, so only fetch the ones that aren't cached yet
+        for (const id of chatIds) {
+            const info = (isFresh && cached.chats.get(id)) || await getGroupChatInfo(id);
+            if (info) {
+                chats.set(id, info);
+            }
+        }
+
+        if (isFresh) {
+            timestamp = cached.timestamp;
+        }
+    } else {
+        // Listing the chat files is cheap. If the list didn't change (no chats were added, removed, or renamed),
+        // the only chat that could have changed is the current one, which is kept up to date by message events.
+        const avatar = context.characters[context.characterId]?.avatar;
+        const fileNames = isFresh ? await getListOfCharacterChats(avatar) : [];
+        const isListUnchanged = isFresh && fileNames.length === cached.chats.size && fileNames.every(x => cached.chats.has(x));
+
+        if (isListUnchanged) {
+            chats = cached.chats;
+            timestamp = cached.timestamp;
+        } else {
+            for (const info of await getPastCharacterChats(context.characterId)) {
+                if (info?.file_name) {
+                    chats.set(getChatNameFromFile(info.file_name), info);
+                }
+            }
+        }
+    }
+
+    // Character or group was switched while loading, don't cache possibly mismatched data
+    if (getChatCacheKey() === cacheKey) {
+        chatInfoCache.delete(cacheKey);
+        chatInfoCache.set(cacheKey, { timestamp, chats });
+
+        while (chatInfoCache.size > CHAT_CACHE_MAX_ENTRIES) {
+            chatInfoCache.delete(chatInfoCache.keys().next().value);
+        }
+    }
+
+    return Array.from(chats.values());
+}
+
+/**
+ * Updates the cached info of the current chat from the chat loaded in memory.
+ * Mirrors how the server reads chat info: the last message's date and text, and the number of messages.
+ * The file size isn't known until the chat is fetched again (when the cache expires).
+ */
+function updateCachedCurrentChat() {
+    const cacheKey = getChatCacheKey();
+    const chatId = getCurrentChatId();
+    const cached = cacheKey ? chatInfoCache.get(cacheKey) : null;
+    const info = chatId ? cached?.chats.get(String(chatId)) : null;
+    const { chat: messages } = SillyTavern.getContext();
+
+    if (!cached || !info || !Array.isArray(messages)) {
+        return;
+    }
+
+    const lastMessage = messages[messages.length - 1];
+    cached.chats.set(String(chatId), {
+        ...info,
+        chat_items: messages.length,
+        mes: lastMessage ? (lastMessage.mes || '[The message is empty]') : '[The chat is empty]',
+        last_mes: lastMessage?.send_date || Date.now(),
+    });
+}
+
+function clearChatInfoCache() {
+    chatInfoCache.clear();
 }
 
 /**
@@ -557,7 +724,7 @@ function addSettings() {
 
     const hint = document.createElement('small');
     hint.classList.add('extensionTopBarSettingsHint');
-    hint.textContent = t`Creation date is read from the chat file name. Chats without a date in their name are listed last. Sorting by activity needs to read every chat file, which may be slower for characters with many chats.`;
+    hint.textContent = t`Creation date is read from the chat file name. Chats without a date in their name are listed last. Sorting by activity needs to read every chat file the first time, which may be slower for characters with many chats.`;
     content.append(hint);
 
     drawer.append(header, content);
@@ -987,4 +1154,25 @@ function restorePanelsState() {
         restorePanelsState();
     });
     eventSource.on(event_types.ONLINE_STATUS_CHANGED, updateStatusDebounced);
+    const messageEvents = [
+        event_types.MESSAGE_SENT,
+        event_types.MESSAGE_RECEIVED,
+        event_types.MESSAGE_EDITED,
+        event_types.MESSAGE_UPDATED,
+        event_types.MESSAGE_DELETED,
+        event_types.MESSAGE_SWIPED,
+        event_types.MESSAGE_SWIPE_DELETED,
+    ];
+    for (const eventName of messageEvents.filter(Boolean)) {
+        eventSource.on(eventName, updateCachedCurrentChat);
+    }
+    // These may change chats of other characters (or the cache keys), so start over
+    const invalidatingEvents = [
+        event_types.CHARACTER_RENAMED,
+        event_types.CHARACTER_RENAMED_IN_PAST_CHAT,
+        event_types.CHARACTER_DELETED,
+    ];
+    for (const eventName of invalidatingEvents.filter(Boolean)) {
+        eventSource.on(eventName, clearChatInfoCache);
+    }
 })();
